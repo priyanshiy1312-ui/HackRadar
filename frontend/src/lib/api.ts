@@ -49,6 +49,9 @@ async function readErrorMessage(response: Response): Promise<string | null> {
 }
 
 export async function apiFetchJson<T>(path: string, init?: RequestInit): Promise<T> {
+  if (init?.signal?.aborted) {
+    throw init.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+  }
   const controller = new AbortController();
   let timedOut = false;
   const timeout = window.setTimeout(() => {
