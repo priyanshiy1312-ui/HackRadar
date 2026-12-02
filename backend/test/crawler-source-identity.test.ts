@@ -71,10 +71,35 @@ async function run() {
     assert.equal(rows.size, 2);
     const secondBefore = rows.get(JSON.stringify(['devpost', 'two']));
     const firstBefore = rows.get(JSON.stringify(['devpost', 'one']));
-    adapter.items = [{ ...raw(' one ', 'devpost', 'first-update'), title: 'Changed event title' }];
+    const firstKey = JSON.stringify(['devpost', 'one']);
+    const original = rows.get(firstKey)!;
+    const previousImage = 'https://example.com/previous-image.png';
+    rows.set(firstKey, {
+      ...original,
+      imageUrl: previousImage,
+      slug: 'curated-existing-slug',
+      canonicalId: 'curated-canonical-id',
+      isDuplicate: true,
+      countryCode: 'IN',
+      eligibility: 'student_only',
+    });
+    adapter.items = [{
+      ...raw(' one ', 'devpost', 'first-update'),
+      title: 'Changed event title',
+      registrationDeadline: new Date('2027-02-15T00:00:00.000Z'),
+    }];
     result = await adapter[path]();
     assert.equal(result.updatedItems, 1); assert.equal(result.newItems, 0);
-    assert.notEqual(rows.get(JSON.stringify(['devpost', 'one'])), firstBefore);
+    assert.notEqual(rows.get(firstKey), firstBefore);
+    const refreshed = rows.get(firstKey)!;
+    assert.equal(refreshed.title, 'Changed event title');
+    assert.equal(refreshed.registrationDeadline?.toISOString(), '2027-02-15T00:00:00.000Z');
+    assert.equal(refreshed.imageUrl, previousImage);
+    assert.equal(refreshed.slug, 'curated-existing-slug');
+    assert.equal(refreshed.canonicalId, 'curated-canonical-id');
+    assert.equal(refreshed.isDuplicate, true);
+    assert.equal(refreshed.countryCode, 'IN');
+    assert.equal(refreshed.eligibility, 'student_only');
     assert.equal(rows.get(JSON.stringify(['devpost', 'two'])), secondBefore);
     adapter.items = [raw('two', 'devpost', 'second-update')];
     result = await adapter[path](); assert.equal(result.updatedItems, 1);

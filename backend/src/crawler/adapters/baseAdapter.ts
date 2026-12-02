@@ -220,8 +220,43 @@ export abstract class BaseAdapter implements SourceAdapter {
     }
     if (inserted.length) return 'new';
 
+    // Refresh source-owned fields while preserving locally curated metadata and identity.
+    const sourceFields = [
+      'sourceUrl',
+      'title',
+      'description',
+      'imageUrl',
+      'organizerName',
+      'registrationDeadline',
+      'submissionDeadline',
+      'startDate',
+      'endDate',
+      'mode',
+      'status',
+      'themes',
+      'location',
+      'prizePool',
+      'prizeType',
+      'prizeDescription',
+      'participantCount',
+    ] as const;
+
+    const refresh: Partial<NewHackathon> = {
+      updatedAt: new Date(),
+      scrapedAt: item.scrapedAt,
+      rawData: item.rawData ?? null,
+    };
+
+    for (const field of sourceFields) {
+      const value = item[field];
+      // Null means the source did not provide a usable value; retain existing data.
+      if (value !== null && value !== undefined) {
+        Object.assign(refresh, { [field]: value });
+      }
+    }
+
     await db.update(hackathons)
-      .set({ updatedAt: new Date(), rawData: item.rawData ?? null })
+      .set(refresh)
       .where(and(eq(hackathons.source, item.source), eq(hackathons.sourceId, item.sourceId)));
     return 'updated';
   }
