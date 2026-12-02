@@ -34,6 +34,7 @@ async function run() {
   let slugQueries = 0;
   let failSlugQuery = false;
   const slugLimits: number[] = [];
+  const filterQueries: { sql: string; params: unknown[] }[] = [];
   const fakeDb = { select: () => ({ from: () => ({
     then: (resolve: (items: Hackathon[]) => void) => {
       fullTableReads += 1;
@@ -41,6 +42,7 @@ async function run() {
     },
     where: (condition: Parameters<PgDialect['sqlToQuery']>[0]) => {
       const query = dialect.sqlToQuery(condition);
+      if (!query.sql.includes('"slug"')) filterQueries.push(query);
       const execute = async () => {
         if (query.sql.includes('"slug"') && query.params.length === 1) {
           assert.equal(query.sql, '"hackathons"."slug" = $1');
@@ -71,6 +73,24 @@ async function run() {
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const request = async (path: string) => { const response = await fetch(base + path); return { code: response.status, body: await response.json() as any }; };
   try {
+    // Verify literal LIKE wildcards are escaped consistently.
+    const checkFilter = async (path: string, expectedParam: string, escapeCount: number) => {
+      filterQueries.length = 0;
+      await request(path);
+      const query = filterQueries.at(-1)!;
+      assert.ok(query, "Expected a generated filter query");
+      assert.ok(query.params.includes(expectedParam), JSON.stringify(query.params));
+      assert.equal((query.sql.match(/ESCAPE/g) || []).length, escapeCount);
+    };
+
+    await checkFilter('/api/hackathons?q=%25', '%\\%%', 4);
+    await checkFilter('/api/hackathons?q=_', '%\\_%', 4);
+    await checkFilter('/api/hackathons?q=active', '%active%', 4);
+    await checkFilter('/api/hackathons?country=%25', '%\\%%', 2);
+    await checkFilter('/api/hackathons?country=_', '%\\_%', 2);
+    await checkFilter('/api/hackathons?theme=%25', '%\\%%', 1);
+    await checkFilter('/api/hackathons?theme=_', '%\\_%', 1);
+
     let result = await request('/api/hackathons');
     assert.equal(result.code, 200);
     assert.deepEqual(result.body.map((r: { slug: string }) => r.slug), ['no-dates', 'closing', 'active', 'hybrid-active']);
