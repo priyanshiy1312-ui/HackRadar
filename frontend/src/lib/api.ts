@@ -63,6 +63,7 @@ export async function apiFetchJson<T>(path: string, init?: RequestInit): Promise
   if (init?.signal?.aborted) {
     throw init.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
   }
+fix/65-pre-aborted-api-signal
 
   const controller = new AbortController();
   let timedOut = false;
