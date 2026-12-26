@@ -235,10 +235,15 @@ export abstract class BaseAdapter implements SourceAdapter {
     }
     if (inserted.length) return 'new';
 
+ fix/81-refresh-source-listings
+    // Refresh source-owned fields while preserving locally curated metadata and identity.
+    const sourceFields = [
+
     // Refresh only fields owned by the upstream source. An explicit null clears
     // nullable source data, while undefined means the partial scrape omitted it.
     // Keep identity, locally curated, deduplication, and crawl metadata untouched.
     const sourceOwnedFields = [
+
       'sourceUrl',
       'title',
       'description',
@@ -256,6 +261,26 @@ export abstract class BaseAdapter implements SourceAdapter {
       'prizeType',
       'prizeDescription',
       'participantCount',
+ fix/81-refresh-source-listings
+    ] as const;
+
+    const refresh: Partial<NewHackathon> = {
+      updatedAt: new Date(),
+      scrapedAt: item.scrapedAt,
+      rawData: item.rawData ?? null,
+    };
+
+    for (const field of sourceFields) {
+      const value = item[field];
+      // Null means the source did not provide a usable value; retain existing data.
+      if (value !== null && value !== undefined) {
+        Object.assign(refresh, { [field]: value });
+      }
+    }
+
+    await db.update(hackathons)
+      .set(refresh)
+
     ] as const satisfies readonly (keyof NewHackathon)[];
     const sourceFieldByColumn: Partial<Record<keyof NewHackathon, keyof RawHackathon>> = {
       imageUrl: 'imageUrl',
@@ -289,6 +314,7 @@ export abstract class BaseAdapter implements SourceAdapter {
     signal?.throwIfAborted();
     await db.update(hackathons)
       .set({ ...refresh, updatedAt: new Date(), rawData: item.rawData ?? null })
+
       .where(and(eq(hackathons.source, item.source), eq(hackathons.sourceId, item.sourceId)));
     return 'updated';
   }
