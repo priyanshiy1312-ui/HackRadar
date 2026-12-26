@@ -237,6 +237,10 @@ function escapeLikePattern(value: string): string {
 }
 
 // Server-side filter builder: builds a WHERE expression using parameterized values
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, (character) => '\\' + character);
+}
+
 function buildWhereClause(params: URLSearchParams) {
   const clauses: any[] = [];
   const q = params.get('q') || params.get('search');
@@ -267,9 +271,15 @@ function buildWhereClause(params: URLSearchParams) {
   }
 
   if (theme) {
+ fix/56-escape-sql-like-wildcards
+    const t = `%${escapeLikePattern(theme.toLowerCase())}%`;
+    // Match literal user input while retaining substring matching.
+    clauses.push(sql`LOWER(array_to_string(${hackathons.themes}, ' ')) LIKE ${t} ESCAPE '\\'`);
+
     const t = escapeLikePattern(theme.toLowerCase());
     // match against joined themes string
     clauses.push(sql`LOWER(array_to_string(${hackathons.themes}, ' ')) LIKE ${'%' + t + '%'} ESCAPE '\\'`);
+
   }
 
   if (q) {
