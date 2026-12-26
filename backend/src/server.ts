@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { summarizeCrawlResults } from './ops/crawlJobSummary';
 
 import { createServer, type ServerResponse, type IncomingMessage } from 'node:http';
 import { randomUUID } from 'node:crypto';
@@ -26,10 +27,11 @@ import { InitiativeSubmissionError, submitInitiativeApplication } from './servic
 import { completeCrawlJobRun, startCrawlJobRun } from './services/crawlJobRuns';
 import { isMaintainerBearer } from './utils/maintainerAuth';
 import { logPrivacySafeFailure } from './utils/safeLog';
+import { handleNotificationRoute } from './notificationRoutes';
 import {
   getFellowshipContributor,
   getFellowshipLeaderboard,
-  getPublicContributors,
+  getPublicContributorsResult,
   recordMergedContribution,
   type RecordContributionInput,
 } from './services/fellowship';
@@ -46,6 +48,7 @@ type ApiHackathon = {
   mode: string;
   status: 'open' | 'closing-soon' | 'ended' | 'upcoming';
   country?: string;
+  location: string | null;
   prize?: string;
   tags: string[];
   organizer: string;
@@ -85,6 +88,7 @@ function toApiHackathon(
     mode: toModeLabel(row.mode),
     status: computedStatus,
     country: row.countryCode ?? undefined,
+    location: row.location ?? null,
     prize: row.prizeDescription?.trim() || formatPrize(row.prizePool),
     tags: Array.isArray(row.themes) ? row.themes.filter(Boolean) : [],
     organizer: row.organizerName?.trim() || toPlatformLabel(row.source),
@@ -228,6 +232,10 @@ function normalizeStatusFilter(status: string | null): DbHackathon['status'] | n
   return normalized;
 }
 
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
+
 // Server-side filter builder: builds a WHERE expression using parameterized values
 function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, (character) => '\\' + character);
@@ -263,9 +271,15 @@ function buildWhereClause(params: URLSearchParams) {
   }
 
   if (theme) {
+ fix/56-escape-sql-like-wildcards
     const t = `%${escapeLikePattern(theme.toLowerCase())}%`;
     // Match literal user input while retaining substring matching.
     clauses.push(sql`LOWER(array_to_string(${hackathons.themes}, ' ')) LIKE ${t} ESCAPE '\\'`);
+
+    const t = escapeLikePattern(theme.toLowerCase());
+    // match against joined themes string
+    clauses.push(sql`LOWER(array_to_string(${hackathons.themes}, ' ')) LIKE ${'%' + t + '%'} ESCAPE '\\'`);
+
   }
 
   if (q) {
@@ -328,14 +342,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       const productionScheduler = await getProductionScheduler();
       const results = await productionScheduler.runFullCycle();
       const summary = {
-        success: results.filter(r => r.success).length,
-        failed: results.filter(r => !r.success).length,
-        skipped: results.filter(r => r.skipped).length,
-        totalSources: results.length,
+        ...summarizeCrawlResults(results),
         timestamp: new Date().toISOString(),
       };
-      const succeeded = summary.failed === 0 && summary.skipped === 0;
-      const status = summary.failed > 0 ? 'failed' : summary.skipped > 0 ? 'skipped' : 'succeeded';
+      const succeeded = summary.failed === 0;
+      const status = summary.status;
       await completeCrawlJobRun(jobId, status, {
         total: summary.totalSources,
         succeeded: summary.success,
@@ -424,6 +435,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
   }
 
+  if (await handleNotificationRoute(req, res, url, origin && isAllowedOrigin(origin) ? origin : undefined)) return;
+
   if (url.pathname === '/crawler/status' && req.method === 'GET') {
     const productionScheduler = await getProductionScheduler();
     const health = await productionScheduler.getHealthStatus();
@@ -497,11 +510,17 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   }
 
   if (url.pathname === '/api/contributors' && req.method === 'GET') {
-    const contributors = await getPublicContributors();
-    sendJson(res, 200, {
-      updatedAt: new Date().toISOString(),
-      contributors,
-    }, origin);
+    const result = await getPublicContributorsResult();
+    sendJson(
+      res,
+      200,
+      {
+        updatedAt: new Date().toISOString(),
+        contributors: result.contributors,
+        partial: result.partial,
+      },
+      origin,
+    );
     return;
   }
 
@@ -516,7 +535,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
   const fellowshipContributorMatch = url.pathname.match(/^\/api\/fellowship\/contributors\/([^/]+)$/);
   if (fellowshipContributorMatch && req.method === 'GET') {
-    const username = decodeURIComponent(fellowshipContributorMatch[1]);
+    let username: string;
+    try {
+      username = decodeURIComponent(fellowshipContributorMatch[1]);
+    } catch {
+      sendJson(res, 400, { error: 'Malformed URL path encoding' }, origin);
+      return;
+    }
     const contributor = await getFellowshipContributor(username);
     if (!contributor) {
       sendJson(res, 404, { error: 'Contributor not found' }, origin);
@@ -558,6 +583,38 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   }
 
   if (url.pathname === '/api/hackathons') {
+    const limitValue = url.searchParams.get('limit');
+    const offsetValue = url.searchParams.get('offset');
+
+    const parsePaginationInteger = (
+      value: string | null,
+      name: string,
+      minimum: number,
+      maximum: number,
+    ): number | null => {
+      if (value === null) return null;
+      if (!/^\d+$/.test(value)) throw new Error(`Invalid ${name} parameter`);
+
+      const parsed = Number(value);
+      if (!Number.isSafeInteger(parsed) || parsed < minimum || parsed > maximum) {
+        throw new Error(`Invalid ${name} parameter`);
+      }
+
+      return parsed;
+    };
+
+    let limit: number | null;
+    let offset: number | null;
+
+    try {
+      limit = parsePaginationInteger(limitValue, 'limit', 1, 100);
+      offset = parsePaginationInteger(offsetValue, 'offset', 0, Number.MAX_SAFE_INTEGER);
+    } catch (error) {
+      sendJson(res, 400, {
+        error: error instanceof Error ? error.message : 'Invalid pagination parameters',
+      }, origin);
+      return;
+    }
     const sortValue = url.searchParams.get('sort');
     const sort = parseHackathonSort(sortValue);
 
@@ -568,8 +625,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
     let where;
     let requestedStatus: DbHackathon['status'] | null;
+    let limit: number | null;
+    let offset: number;
 
     try {
+      limit = parseOptionalBoundedInt(url.searchParams.get('limit'), 'limit', 1, 100);
+      offset = parseOptionalBoundedInt(url.searchParams.get('offset'), 'offset', 0, 100_000) ?? 0;
       where = buildWhereClause(url.searchParams);
       requestedStatus = normalizeStatusFilter(url.searchParams.get('status'));
     } catch (err) {
@@ -581,7 +642,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       ? await db.select().from(hackathons).where(where)
       : await getHackathons();
 
-    const filtered = sortHackathons(rows, sort)
+    const allFiltered = sortHackathons(rows, sort)
       .map((row) => ({ row, status: getStatus(row) }))
       .filter(({ status }) => {
         if (requestedStatus && status.replace('-', '_') !== requestedStatus) return false;
@@ -589,7 +650,21 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         return true;
       });
 
+ fix/current-computed-status-deadline-alerts
+    const filtered = limit !== null
+      ? allFiltered.slice(offset, offset + limit)
+      : offset > 0
+        ? allFiltered.slice(offset)
+        : allFiltered;
+
     sendJson(res, 200, filtered.map(({ row, status }) => toApiHackathon(row, status)), origin);
+
+    const paginated = limit === null && offset === null
+      ? filtered
+      : filtered.slice(offset ?? 0, limit === null ? undefined : (offset ?? 0) + limit);
+
+    sendJson(res, 200, paginated.map(({ row, status }) => toApiHackathon(row, status)), origin);
+
 
     return;
   }
@@ -630,7 +705,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
   const match = url.pathname.match(/^\/api\/hackathons\/([^/]+)$/);
   if (match) {
-    const slug = decodeURIComponent(match[1]);
+    let slug: string;
+    try {
+      slug = decodeURIComponent(match[1]);
+    } catch {
+      sendJson(res, 400, { error: 'Malformed URL path encoding' }, origin);
+      return;
+    }
     const [row] = await db
       .select()
       .from(hackathons)
@@ -650,6 +731,31 @@ server.listen(PORT, HOST, () => {
   console.info(`Health endpoints: /health, /crawler/status, /crawler/history, /crawler/metrics, /crawler/queue, /crawler/cache`);
 });
 
+function parseOptionalBoundedInt(
+  value: string | null,
+  parameter: string,
+  min: number,
+  max: number,
+): number | null {
+  if (value === null) return null;
+
+  const normalized = value.trim();
+  if (!normalized || !/^\d+$/.test(normalized)) {
+    throw new Error(
+      `Invalid ${parameter} parameter: must be an integer between ${min} and ${max}.`,
+    );
+  }
+
+  const parsed = Number(normalized);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+    throw new Error(
+      `Invalid ${parameter} parameter: must be an integer between ${min} and ${max}.`,
+    );
+  }
+
+  return parsed;
+}
+
 let localSchedulerInterval: NodeJS.Timeout | null = null;
 if (process.env.LOCAL_SCHEDULER === 'true' && process.env.NODE_ENV !== 'production') {
   const intervalMs = Number(process.env.SCHEDULER_INTERVAL_MS) || 300000;
@@ -664,9 +770,9 @@ if (process.env.LOCAL_SCHEDULER === 'true' && process.env.NODE_ENV !== 'producti
   }, intervalMs);
 }
 
-process.on('SIGTERM', async () => {
+process.on('SIGTERM', () => {
   console.info('SIGTERM received, shutting down...');
   if (localSchedulerInterval) clearInterval(localSchedulerInterval);
-  await distributedLockService.forceRelease('scheduler_run', 'scheduler');
+  // The active crawl releases its own lease. Otherwise the lease expires.
   server.close(() => process.exit(0));
 });
